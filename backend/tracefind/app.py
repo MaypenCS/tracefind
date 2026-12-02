@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -22,14 +22,17 @@ from .public import public_middleware, public_mode
 from .report.router import router as report_router
 from .report.scoring import build_report
 from .sites import load_sites
+from .stats import record_breach_lookup, stats_middleware
+from .stats import router as stats_router
 from .verify.router import get_verification_service
 from .verify.router import router as verify_router
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 
 app = FastAPI(title="tracefind", version=__version__)
-for _r in (report_router, verify_router, history_router, domain_router):
+for _r in (report_router, verify_router, history_router, domain_router, stats_router):
     app.include_router(_r)
+app.middleware("http")(stats_middleware)   # anonymous counters for /stats
 app.middleware("http")(public_middleware)  # no-op unless TRACEFIND_PUBLIC=1
 
 
@@ -111,7 +114,7 @@ class BreachQuery(BaseModel):
 
 
 @app.post("/api/breach")
-async def breach_lookup(q: BreachQuery, x_tracefind_verify: str | None = Header(default=None)):
+async def breach_lookup(q: BreachQuery, request: Request, x_tracefind_verify: str | None = Header(default=None)):
     term = q.term.strip()
     if not term or len(term) > 254:
         raise HTTPException(400, "Enter an email address or username.")
@@ -123,6 +126,7 @@ async def breach_lookup(q: BreachQuery, x_tracefind_verify: str | None = Header(
         raise HTTPException(403, detail={"message": "Verify you own this email address to see its breach results.",
                                          "verify_required": True})
     results = await breach.lookup(term, q.providers)
+    record_breach_lookup(request, is_email, results)
     scan = scan_from_breach_results(term, results)
     if is_email:  # email breach checks are saved to history; username breach checks are one-off
         out = save_and_report(scan)
