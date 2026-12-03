@@ -18,7 +18,7 @@ from tracefind.report.models import DomainCheck, Severity
 
 from tracefind.report.brand import brand_domain
 
-from .util import DomainError, resolve_public
+from .util import DomainError, pinned_address, resolve_public
 
 USER_AGENT = (f"TraceFind/1.0 (+https://{brand_domain()}; exposure check)" if brand_domain()
               else "TraceFind/1.0 (exposure check)")
@@ -38,10 +38,15 @@ class CertInfo:
     tls_version: str = ""
 
 
-def fetch_cert(host: str, port: int = 443, timeout: float = 8.0) -> CertInfo:
+def fetch_cert(host: str, port: int = 443, timeout: float = 8.0,
+               public_check: Callable[[str], list[str]] = resolve_public) -> CertInfo:
     ctx = ssl.create_default_context()
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
+        ip = pinned_address(host, public_check)   # connect to the vetted IP, not a fresh lookup
+    except DomainError:
+        return CertInfo(ok=False, error="connection failed: address not public")
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as s:
                 cert = s.getpeercert()
                 exp = datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notAfter"]), tz=timezone.utc)
