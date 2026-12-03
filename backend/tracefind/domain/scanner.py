@@ -81,7 +81,7 @@ def scan_domain(
                 checks += web.check_cert(host, cert)
                 break
         if web_host:
-            redirect, headers = web.fetch_homepage(web_host, client)
+            redirect, headers = web.fetch_homepage(web_host, client, public_check=public_check)
             checks += web.check_headers(web_host, redirect, headers)
             sources.append(SourceStatus(name=f"Website ({web_host})", status="ok"))
         else:

@@ -308,3 +308,42 @@ def test_nonexistent_domain_and_dns_failure():
                        cert_fetcher=GOOD_CERT, public_check=PUBLIC)
     assert not any(c.id in ("spf", "dmarc") for c in scan.domain.checks)  # no false "No SPF"
     assert any(s.status == "error" and s.name.startswith("DNS") for s in scan.sources)
+
+
+# ---------------------------------------------------------------- SSRF: redirects to internal hosts
+
+def _redirecting_client(target, seen):
+    def handler(req: httpx.Request):
+        seen.append(str(req.url))
+        if req.url.host == "example.ca":
+            return httpx.Response(302, headers={"Location": target})
+        return httpx.Response(200, headers={"Server": "internal-admin/1.0"})
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _guard(host):
+    from tracefind.domain.util import is_public_ip
+    ip = {"example.ca": "93.184.216.34", "www.example.ca": "93.184.216.34",
+          "cdn.example.net": "151.101.1.1", "evil-rebind.example": "10.0.0.5"}.get(host, host)
+    if not is_public_ip(ip):
+        raise DomainError(f"{host} points to a private or reserved address ({ip}); refusing to scan.")
+    return [ip]
+
+
+@pytest.mark.parametrize("target", ["http://127.0.0.1:8000/stats", "http://169.254.169.254/latest/meta-data/",
+                                    "https://evil-rebind.example/", "file:///etc/passwd"])
+def test_homepage_refuses_redirect_to_internal(target):
+    from tracefind.domain.web import fetch_homepage
+    seen = []
+    _, headers = fetch_homepage("example.ca", _redirecting_client(target, seen), public_check=_guard)
+    assert headers == {}
+    assert all("example.ca" in u for u in seen), seen  # never requested the internal host
+
+
+def test_homepage_follows_public_redirect():
+    from tracefind.domain.web import fetch_homepage
+    seen = []
+    _, headers = fetch_homepage("example.ca", _redirecting_client("https://cdn.example.net/home", seen),
+                                public_check=_guard)
+    assert headers.get("server") == "internal-admin/1.0"
+    assert seen[-1] == "https://cdn.example.net/home"
