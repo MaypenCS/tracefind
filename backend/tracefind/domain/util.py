@@ -4,7 +4,10 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+from typing import Callable, Optional
 from urllib.parse import urlsplit
+
+import httpx
 
 _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 BLOCKED_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".test", ".invalid")
@@ -54,3 +57,54 @@ def resolve_public(host: str) -> list[str]:
     if bad:
         raise DomainError(f"{host} points to a private or reserved address ({bad[0]}); refusing to scan.")
     return ips
+
+
+def pick_ip(ips: list[str]) -> str:
+    """Prefer IPv4 (not every server has working IPv6 egress)."""
+    return next((ip for ip in ips if ":" not in ip), ips[0])
+
+
+def pinned_address(host: str, public_check: Callable[[str], list[str]] = resolve_public) -> str:
+    """Resolve host once, refuse non-public answers, and return the single IP to connect to.
+
+    Connecting to this exact IP (instead of letting the socket/HTTP library resolve the name
+    again) closes the DNS-rebinding gap: a hostile domain can't answer the safety check with a
+    public IP and the real connection with 127.0.0.1.
+    """
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        return pick_ip(public_check(host))
+    if not is_public_ip(str(literal)):
+        raise DomainError(f"{host} is a private or reserved address; refusing to connect.")
+    return str(literal)
+
+
+class PinnedTransport(httpx.BaseTransport):
+    """httpx transport that connects only to vetted public IPs.
+
+    Each request's hostname is resolved and checked once; the connection then goes to that IP,
+    with the original name kept in the Host header and as the TLS SNI / certificate hostname,
+    so HTTPS verification still works normally. Keep-alive is off so a pooled connection made
+    for one hostname is never reused for another name on the same IP.
+    """
+
+    def __init__(self, inner: Optional[httpx.BaseTransport] = None,
+                 public_check: Callable[[str], list[str]] = resolve_public):
+        self._inner = inner or httpx.HTTPTransport(
+            verify=True, limits=httpx.Limits(max_keepalive_connections=0))
+        self._check = public_check
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        try:
+            ip = pinned_address(host, self._check)
+        except DomainError as e:
+            raise httpx.ConnectError(str(e), request=request) from e
+        if ip != host:
+            request.url = request.url.copy_with(host=ip)
+            request.extensions = {**request.extensions, "sni_hostname": host}
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        self._inner.close()

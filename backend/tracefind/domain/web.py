@@ -9,13 +9,16 @@ import socket
 import ssl
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from tracefind.report.models import DomainCheck, Severity
 
 from tracefind.report.brand import brand_domain
+
+from .util import DomainError, pinned_address, resolve_public
 
 USER_AGENT = (f"TraceFind/1.0 (+https://{brand_domain()}; exposure check)" if brand_domain()
               else "TraceFind/1.0 (exposure check)")
@@ -35,10 +38,15 @@ class CertInfo:
     tls_version: str = ""
 
 
-def fetch_cert(host: str, port: int = 443, timeout: float = 8.0) -> CertInfo:
+def fetch_cert(host: str, port: int = 443, timeout: float = 8.0,
+               public_check: Callable[[str], list[str]] = resolve_public) -> CertInfo:
     ctx = ssl.create_default_context()
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
+        ip = pinned_address(host, public_check)   # connect to the vetted IP, not a fresh lookup
+    except DomainError:
+        return CertInfo(ok=False, error="connection failed: address not public")
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as s:
                 cert = s.getpeercert()
                 exp = datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notAfter"]), tz=timezone.utc)
@@ -140,7 +148,34 @@ def check_headers(host: str, http_redirects_to_https: Optional[bool], headers: d
     return out
 
 
-def fetch_homepage(host: str, client: httpx.Client) -> tuple[Optional[bool], dict[str, str]]:
+MAX_REDIRECTS = 5
+
+
+def _get_public(client: httpx.Client, url: str, public_check: Callable[[str], list[str]]) -> Optional[httpx.Response]:
+    """GET url, following redirects by hand and only to hosts that resolve to public addresses.
+
+    httpx's follow_redirects=True would happily follow a Location: http://127.0.0.1:8000/ or
+    http://169.254.169.254/ set by the scanned site, turning a public scan into a request against
+    the server's own internal services (SSRF). Returns None if a hop is refused.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        try:
+            public_check(parts.hostname)
+        except DomainError:
+            return None
+        r = client.get(url, follow_redirects=False)
+        loc = r.headers.get("location")
+        if not (r.is_redirect and loc):
+            return r
+        url = urljoin(url, loc)
+    return None
+
+
+def fetch_homepage(host: str, client: httpx.Client,
+                   public_check: Callable[[str], list[str]] = resolve_public) -> tuple[Optional[bool], dict[str, str]]:
     """Returns (http_redirects_to_https, https_headers)."""
     redirect = None
     try:
@@ -150,8 +185,8 @@ def fetch_homepage(host: str, client: httpx.Client) -> tuple[Optional[bool], dic
     except httpx.HTTPError:
         pass
     try:
-        r = client.get(f"https://{host}/", follow_redirects=True)
-        return redirect, dict(r.headers)
+        r = _get_public(client, f"https://{host}/", public_check)
+        return redirect, dict(r.headers) if r is not None else {}
     except httpx.HTTPError:
         return redirect, {}
 

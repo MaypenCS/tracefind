@@ -12,7 +12,7 @@ from .breached_service import check_breached_service
 from .email_auth import DnsPythonResolver, DnsUnavailable, Resolver, run_email_checks
 from .ownership import check_ownership
 from .probes import run_probes
-from .util import DomainError, normalize_domain, resolve_public
+from .util import DomainError, PinnedTransport, normalize_domain, resolve_public
 
 
 class OwnershipRequired(Exception):
@@ -20,7 +20,8 @@ class OwnershipRequired(Exception):
 
 
 def make_client() -> httpx.Client:
-    return httpx.Client(timeout=10.0, headers={"User-Agent": web.USER_AGENT}, verify=True)
+    # PinnedTransport: every connection goes to an IP that was checked as public (anti DNS-rebinding).
+    return httpx.Client(timeout=10.0, headers={"User-Agent": web.USER_AGENT}, transport=PinnedTransport())
 
 
 def scan_domain(
@@ -81,7 +82,7 @@ def scan_domain(
                 checks += web.check_cert(host, cert)
                 break
         if web_host:
-            redirect, headers = web.fetch_homepage(web_host, client)
+            redirect, headers = web.fetch_homepage(web_host, client, public_check=public_check)
             checks += web.check_headers(web_host, redirect, headers)
             sources.append(SourceStatus(name=f"Website ({web_host})", status="ok"))
         else:

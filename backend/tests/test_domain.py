@@ -308,3 +308,101 @@ def test_nonexistent_domain_and_dns_failure():
                        cert_fetcher=GOOD_CERT, public_check=PUBLIC)
     assert not any(c.id in ("spf", "dmarc") for c in scan.domain.checks)  # no false "No SPF"
     assert any(s.status == "error" and s.name.startswith("DNS") for s in scan.sources)
+
+
+# ---------------------------------------------------------------- SSRF: redirects to internal hosts
+
+def _redirecting_client(target, seen):
+    def handler(req: httpx.Request):
+        seen.append(str(req.url))
+        if req.url.host == "example.ca":
+            return httpx.Response(302, headers={"Location": target})
+        return httpx.Response(200, headers={"Server": "internal-admin/1.0"})
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def _guard(host):
+    from tracefind.domain.util import is_public_ip
+    ip = {"example.ca": "93.184.216.34", "www.example.ca": "93.184.216.34",
+          "cdn.example.net": "151.101.1.1", "evil-rebind.example": "10.0.0.5"}.get(host, host)
+    if not is_public_ip(ip):
+        raise DomainError(f"{host} points to a private or reserved address ({ip}); refusing to scan.")
+    return [ip]
+
+
+@pytest.mark.parametrize("target", ["http://127.0.0.1:8000/stats", "http://169.254.169.254/latest/meta-data/",
+                                    "https://evil-rebind.example/", "file:///etc/passwd"])
+def test_homepage_refuses_redirect_to_internal(target):
+    from tracefind.domain.web import fetch_homepage
+    seen = []
+    _, headers = fetch_homepage("example.ca", _redirecting_client(target, seen), public_check=_guard)
+    assert headers == {}
+    assert all("example.ca" in u for u in seen), seen  # never requested the internal host
+
+
+def test_homepage_follows_public_redirect():
+    from tracefind.domain.web import fetch_homepage
+    seen = []
+    _, headers = fetch_homepage("example.ca", _redirecting_client("https://cdn.example.net/home", seen),
+                                public_check=_guard)
+    assert headers.get("server") == "internal-admin/1.0"
+    assert seen[-1] == "https://cdn.example.net/home"
+
+
+# ---------------------------------------------------------------- DNS rebinding: connections pinned to vetted IPs
+
+def test_pinned_transport_connects_to_checked_ip():
+    from tracefind.domain.util import PinnedTransport
+    seen = []
+
+    def inner(req: httpx.Request):
+        seen.append(req)
+        return httpx.Response(200)
+    calls = []
+
+    def check(host):
+        calls.append(host)
+        return ["2606:2800::1", "93.184.216.34"]
+    c = httpx.Client(transport=PinnedTransport(httpx.MockTransport(inner), public_check=check))
+    c.get("https://example.ca/x")
+    r = seen[0]
+    assert r.url.host == "93.184.216.34"            # IPv4 preferred, and no second lookup by the socket
+    assert r.headers["host"] == "example.ca"         # virtual host preserved
+    assert r.extensions["sni_hostname"] == "example.ca"  # TLS SNI + cert hostname check preserved
+    assert calls == ["example.ca"]                    # resolved exactly once per request
+
+
+@pytest.mark.parametrize("url", ["http://rebind.example/", "http://127.0.0.1:8000/", "http://[::1]/",
+                                 "http://169.254.169.254/latest/meta-data/"])
+def test_pinned_transport_refuses_private(url):
+    from tracefind.domain.util import PinnedTransport
+    hit = []
+
+    def check(host):
+        raise DomainError(f"{host} points to a private or reserved address (10.0.0.5); refusing to scan.")
+    c = httpx.Client(transport=PinnedTransport(httpx.MockTransport(lambda r: hit.append(r) or httpx.Response(200)),
+                                               public_check=check))
+    with pytest.raises(httpx.ConnectError):
+        c.get(url)
+    assert hit == []
+
+
+def test_fetch_cert_refuses_private_without_connecting(monkeypatch):
+    import socket as _s
+    from tracefind.domain.web import fetch_cert
+
+    def boom(*a, **k):
+        raise AssertionError("must not open a socket")
+    monkeypatch.setattr(_s, "create_connection", boom)
+
+    def private(host):
+        raise DomainError("private")
+    info = fetch_cert("rebind.example", public_check=private)
+    assert not info.ok and info.error.startswith("connection failed")
+
+
+def test_make_client_uses_pinned_transport():
+    from tracefind.domain.scanner import make_client
+    from tracefind.domain.util import PinnedTransport
+    with make_client() as c:
+        assert isinstance(c._transport, PinnedTransport)
