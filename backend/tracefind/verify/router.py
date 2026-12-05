@@ -43,8 +43,10 @@ class ConfirmIn(BaseModel):
 
 def _client_ip(request: Request) -> str:
     # Behind Cloudflare Tunnel, TRACEFIND_TRUST_CLOUDFLARE=1 makes this the real visitor IP.
-    from tracefind.public import client_ip
-    return client_ip(request)
+    # IPv6 visitors are grouped per /64 so the per-network code limit can't be skipped by
+    # rotating addresses (see tracefind.public.rate_key).
+    from tracefind.public import client_key
+    return client_key(request)
 
 
 def _raise(e: VerifyError):
