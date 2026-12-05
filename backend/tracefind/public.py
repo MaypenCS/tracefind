@@ -9,9 +9,14 @@ When tracefind runs as a public website instead of on your own PC:
 Behind Cloudflare Tunnel, set TRACEFIND_TRUST_CLOUDFLARE=1 so the visitor's real IP comes from
 the CF-Connecting-IP header. Only do that when tracefind listens on 127.0.0.1 behind the tunnel;
 otherwise anyone could fake the header.
+
+Rate limits count IPv6 visitors per /64 network, not per address: one home or server usually
+gets a whole /64 (18 quintillion addresses), so per-address limits could be skipped just by
+changing address.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import threading
 import time
@@ -37,6 +42,33 @@ def client_ip(request: Request) -> str:
         if cf:
             return cf
     return request.client.host if request.client else "unknown"
+
+
+IPV6_PREFIX = 64
+
+
+def rate_key(ip: str) -> str:
+    """The bucket a visitor's requests are counted in.
+
+    IPv4 -> the address itself. IPv6 -> its /64 network. IPv4-mapped IPv6 (::ffff:1.2.3.4) -> the
+    IPv4 address. Anything that isn't an IP (e.g. "testclient", "unknown") is kept as-is, capped
+    in length so a junk header can't bloat memory.
+    """
+    raw = (ip or "").strip()
+    try:
+        addr = ipaddress.ip_address(raw.split("%", 1)[0])  # drop an IPv6 zone id like %eth0
+    except ValueError:
+        return raw[:64] or "unknown"
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.IPv6Network((addr, IPV6_PREFIX), strict=False))
+    return str(addr)
+
+
+def client_key(request: Request) -> str:
+    """Rate-limit key for this request: client_ip() grouped by rate_key()."""
+    return rate_key(client_ip(request))
 
 
 # (method or "*", path prefix, max requests, window seconds). First match wins.
@@ -114,7 +146,7 @@ async def public_middleware(request: Request, call_next):
     if path in ("/docs", "/redoc", "/openapi.json"):
         return JSONResponse({"detail": "Not found"}, status_code=404)
     if path.startswith("/api/"):
-        wait = limiter.check(client_ip(request), request.method, path)
+        wait = limiter.check(client_key(request), request.method, path)
         if wait is not None:
             return JSONResponse({"detail": f"Too many requests. Try again in {wait // 60 + 1} minute(s)."},
                                 status_code=429, headers={"Retry-After": str(wait)})
