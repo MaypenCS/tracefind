@@ -120,11 +120,81 @@ Save, then open **https://tracefind.maypencs.net** 🎉
 
 ## Updating later
 
+Back up first. If the backup fails, stop here.
+
 ```bash
-cd /opt/tracefind && sudo git pull
+cd /opt/tracefind
+sudo bash scripts/backup.sh                     # prints the path of each copy
+sudo git status --short                         # must print nothing; if not, stop and check why
+sudo git rev-parse HEAD | sudo tee /var/backups/tracefind/previous-commit
+sudo git pull --ff-only origin main
 sudo backend/.venv/bin/pip install -r backend/requirements.txt
 sudo systemctl restart tracefind
 ```
+
+**First time only:** an install that doesn't have `scripts/backup.sh` yet can run GitHub's copy
+without changing the checkout:
+
+```bash
+cd /opt/tracefind && sudo git fetch origin
+sudo git show origin/main:scripts/backup.sh | sudo bash -s
+```
+
+Then check it:
+
+```bash
+systemctl is-active tracefind                                   # active
+curl -fsS http://127.0.0.1:8000/api/config; echo                # should include "public": true
+curl -fsS https://tracefind.maypencs.net/api/health; echo
+journalctl -u tracefind -n 50 --no-pager                        # no tracebacks since the restart
+```
+
+## Backups and rolling back
+
+`scripts/backup.sh [DATA_DIR] [BACKUP_DIR]` is safe to run while the site is up. It copies
+`history.db` and `stats.db` from `/var/lib/tracefind` to `/var/backups/tracefind`, with the UTC time
+in the file names, and runs an integrity check on each copy. A non-zero exit means no usable backup
+was made. It leaves out `verify.db` (short-lived sign-in codes that the app recreates) and never
+reads `/etc/tracefind/tracefind.env`, so keep `TRACEFIND_SECRET` and the mail password in the
+password manager.
+
+**Roll back the code** to the commit saved before the update:
+
+```bash
+cd /opt/tracefind
+PREV=$(sudo cat /var/backups/tracefind/previous-commit)
+sudo git checkout --detach "$PREV"
+sudo backend/.venv/bin/pip install -r backend/requirements.txt
+sudo systemctl restart tracefind
+```
+
+Run the same checks as after an update. The next update starts with `sudo git checkout main`.
+
+**Restore the data** only if it's damaged. It drops every scan saved since the backup, and brings
+back scans that visitors deleted after it was made. Keep the damaged file until the site is checked:
+
+```bash
+sudo systemctl stop tracefind
+sudo mv /var/lib/tracefind/history.db /var/lib/tracefind/history.db.damaged
+sudo rm -f /var/lib/tracefind/history.db-journal         # belongs to the damaged file
+sudo install -o tracefind -g tracefind -m 600 \
+  /var/backups/tracefind/history_<timestamp>.db /var/lib/tracefind/history.db
+sudo systemctl start tracefind
+```
+
+`stats.db` is restored the same way, with its own name.
+
+**Old copies hold visitors' emails and results**, and the script never deletes them. Remove the ones
+you no longer need, so they don't outlive the site's own retention (`TRACEFIND_HISTORY_DAYS`). This
+lists copies older than 30 days; add `-delete` at the end once the list looks right:
+
+```bash
+sudo find /var/backups/tracefind -name '*.db' -mtime +30 -print
+```
+
+**Romaine to confirm on the server:**
+- the paths above match the live install, and `/var/backups` has enough free space
+- how long to keep copies, and whether one should also be stored off the server
 
 ## Good to know
 
