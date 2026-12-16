@@ -127,6 +127,7 @@ cd /opt/tracefind
 sudo bash scripts/backup.sh                     # prints the path of each copy
 sudo git status --short                         # must print nothing; if not, stop and check why
 sudo git rev-parse HEAD | sudo tee /var/backups/tracefind/previous-commit
+sudo backend/.venv/bin/pip freeze | sudo tee /var/backups/tracefind/previous-packages.txt
 sudo git pull --ff-only origin main
 sudo backend/.venv/bin/pip install -r backend/requirements.txt
 sudo systemctl restart tracefind
@@ -164,7 +165,7 @@ password manager.
 cd /opt/tracefind
 PREV=$(sudo cat /var/backups/tracefind/previous-commit)
 sudo git checkout --detach "$PREV"
-sudo backend/.venv/bin/pip install -r backend/requirements.txt
+sudo backend/.venv/bin/pip install -r /var/backups/tracefind/previous-packages.txt
 sudo systemctl restart tracefind
 ```
 
@@ -198,6 +199,11 @@ sudo find /var/backups/tracefind -name '*.db' -mtime +30 -print
 
 ## Good to know
 
+- **Package versions are pinned.** `backend/constraints.txt` holds the exact versions CI tested, and
+  `backend/requirements.txt` points to it, so the normal install command also applies package updates.
+  `previous-packages.txt` records what was installed before the update, so a rollback restores those
+  versions too. The weekly `dependency-audit` workflow goes red if a pinned version has a known
+  vulnerability.
 - **Free breach source limits:** XposedOrNot's free tier allows about 100 lookups a day from one IP,
   and every visitor shares the laptop's IP. When that runs out, visitors see a "try again later"
   message. XposedOrNot's free API is meant for personal, low-volume use, so for real traffic, add an
