@@ -1,6 +1,6 @@
 # tracefind
 
-**OSINT username + breach lookup by [Maypen Cybersecurity](https://maypen.ca) · @MaypenCS**
+**OSINT username + breach lookup by [Maypen Cybersecurity](https://maypencs.net) · @MaypenCS**
 
 Type a username and tracefind checks 460+ sites at once, streaming each hit to the screen as it lands.
 Type an email and it checks breach databases: XposedOrNot works out of the box with no key, and
